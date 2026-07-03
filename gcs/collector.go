@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -64,6 +65,13 @@ var (
 		},
 		[]string{"bucket", "folder"},
 	)
+
+	// lastFolders tracks, per bucket, the set of folders seen in the previous
+	// collection so that folders which have since disappeared can have their
+	// metric series removed. lastFoldersMu guards the map because each bucket
+	// is collected by its own goroutine.
+	lastFoldersMu sync.Mutex
+	lastFolders   = make(map[string]map[string]bool)
 )
 
 // Update runs the collector query and atomically updates the cached metrics.
@@ -88,6 +96,34 @@ func Update(ctx context.Context, client *storage.Client, bucket string) error {
 	}
 	for f, d := range folderDate {
 		promFolderDate.WithLabelValues(bucket, f).Set(float64(d))
+	}
+
+	// Determine which folders have disappeared since the last collection while
+	// holding the lock, then swap in the new set and release it. The metric
+	// deletions below take their own internal locks, so keeping them out of the
+	// critical section avoids serializing bucket goroutines against each other.
+	current := make(map[string]bool, len(folderCount))
+	for f := range folderCount {
+		current[f] = true
+	}
+	lastFoldersMu.Lock()
+	var removed []string
+	for f := range lastFolders[bucket] {
+		if !current[f] {
+			removed = append(removed, f)
+		}
+	}
+	lastFolders[bucket] = current
+	lastFoldersMu.Unlock()
+
+	// Drop series for folders that have disappeared (e.g. a deprecated backup
+	// folder moved to an archive bucket). Otherwise their stale gauge values
+	// linger in the registry indefinitely and keep firing freshness alerts
+	// until the process is restarted.
+	for _, f := range removed {
+		promFolderFiles.DeleteLabelValues(bucket, f)
+		promFolderBytes.DeleteLabelValues(bucket, f)
+		promFolderDate.DeleteLabelValues(bucket, f)
 	}
 
 	log.Println("Total time to Update:", time.Since(start))
